@@ -4,7 +4,7 @@ A small (149M) language model I trained from scratch on raw UTF-8 bytes. There i
 
 Under the hood it groups bytes into patches of 4 with a small causal VAE (`z=256`) and runs them through a 12-layer attention trunk (`d=768`). I pretrained it on 21B bytes, then blended three post-training runs into one checkpoint (`0.50` SFT+GRPO, `0.25` DPO, `0.25` SimPO).
 
-![Benchmark chart](assets/exp61_benchmarks.png)
+![Benchmark chart](assets/exp61_benchmarks_v2.png)
 
 ## Numbers
 
