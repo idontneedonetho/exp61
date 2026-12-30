@@ -1,8 +1,20 @@
-# exp61
+# vae-guely-bytes
 
-A small (149M) language model I trained from scratch on raw UTF-8 bytes. There is no BPE or WordPiece tokenizer — it reads and writes bytes directly.
+Small language models I train from scratch on raw UTF-8 bytes (`vocab=256`). There is no BPE or WordPiece tokenizer — they read and write bytes directly. Each experiment lives on its own branch (`exp6.1`, `exp8`, ...).
 
-It only saw **21B bytes (~5.2B tokens equivalent)**, which is **4.6x less text** than Supra2.6/2.7 (24B tokens), **11x less** than TinyNX (59B tokens), and **380x less** than SmolLM2 (2T tokens).
+## Partial release: `exp8 @ 4B` bytes (~1.0B tokens eq.)
+
+Full `170.98B`-byte (`~42.7B` tok eq.) pretraining for **`exp8`** is still running, so this is an early snapshot taken at **4B bytes (~1.0B tokens equivalent)** — **5.2x less data** than `exp6.1` (`21B` bytes), yet it already sweeps `exp6.1` **5-for-5** (`47.00%` MC mean vs `45.13%`, and `62.05%` BoolQ vs SmolLM2-135M's `58.6%`).
+
+Under the hood, `exp8` (`135M`) uses a tighter `S=2` causal Byte-Patch VAE (`z=256`), an 8-layer wide trunk (`d=1024`), and a **Rectified Flow-Matching head (`LatentFlowHead`)** with dynamic test-time refinement steps (`0–4` Euler steps). After pretraining to `4B` bytes, I blended three post-training runs (`0.50` SFT+GRPO, `0.25` DPO, `0.25` SimPO).
+
+![exp8 @ 4B Preview vs exp6.1](assets/exp8_4b_benchmarks.png)
+
+**Try it right in your browser (no download, WebGPU/WASM):** **[Chat with exp8 (4B preview)](https://idontneedonetho.github.io/vae-guely-bytes/)** *(~286 MB fp16 preview — exact `fp32`↔`fp16`↔`ONNX` parity verified; run `python chat.py` locally for full precision).*
+
+## Previous release: `exp6.1` (branch `exp6.1`)
+
+A small (149M) language model I trained from scratch on raw UTF-8 bytes. It only saw **21B bytes (~5.2B tokens equivalent)**, which is **4.6x less text** than Supra2.6/2.7 (24B tokens), **11x less** than TinyNX (59B tokens), and **380x less** than SmolLM2 (2T tokens).
 
 Under the hood it groups bytes into patches of 4 with a small causal VAE (`z=256`) and runs them through a 12-layer attention trunk (`d=768`). After pretraining on 21B bytes, I blended three post-training runs into one checkpoint (`0.50` SFT+GRPO, `0.25` DPO, `0.25` SimPO).
 
