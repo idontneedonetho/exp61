@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
-  <title>exp8 (4B preview) — Browser Chat</title>
+  <title>Exp8-135M (v5) — Browser Chat</title>
   <script src="https://cdn.jsdelivr.net/npm/onnxruntime-web@1.31.1/dist/ort.webgpu.min.js"></script>
   <style>
     :root {
@@ -29,7 +29,7 @@
       background: var(--panel); display: flex; align-items: center;
       justify-content: space-between; gap: 10px; flex-wrap: wrap;
     }
-    .title { display: flex; align-items: center; gap: 10px; }
+    .title { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
     .title h1 { margin: 0; font-size: 15px; font-weight: 600; }
     .badge {
       font-size: 11px; padding: 2px 8px; border-radius: 999px;
@@ -61,6 +61,12 @@
     }
     .user { align-self: flex-end; background: var(--accent); color: #fff; }
     .bot { align-self: flex-start; background: var(--panel); border: 1px solid var(--border); }
+    .tool-log {
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      font-size: 11.5px; color: #9ecbff; background: #0e1623;
+      border: 1px solid #1f3352; border-radius: 8px;
+      padding: 5px 8px; margin-bottom: 8px; white-space: pre-wrap;
+    }
     .dots { display: inline-flex; gap: 4px; align-items: center; padding: 2px 0; }
     .dots span {
       width: 6px; height: 6px; border-radius: 50%; background: var(--muted);
@@ -81,7 +87,7 @@
     }
     input[type="text"] {
       flex: 1; padding: 10px 12px; border-radius: 8px; border: 1px solid var(--border);
-      background: var(--bg); color: var(--text); font-size: 14px;
+      background: var(--bg); color: var(--text); font-size: 14px; min-width: 0;
     }
     select {
       padding: 10px 8px; border-radius: 8px; border: 1px solid var(--border);
@@ -101,19 +107,19 @@
 <body>
   <header>
     <div class="title">
-      <h1>exp8 (4B preview)</h1>
+      <h1>Exp8-135M (v5)</h1>
       <span id="backendBadge" class="badge">Loading…</span>
       <span id="speedBadge" class="badge" style="display:none">0 B/s</span>
     </div>
-    <span style="font-size:11px;color:#8b949e">fp16 preview · run <code>python chat.py</code> locally for full precision</span>
+    <span style="font-size:11px;color:#8b949e">tokenizer-free raw UTF-8 bytes · Harmony chat + browser search/calc tools</span>
     <div class="actions">
       <button id="resetBtn" type="button">New chat</button>
-      <a href="https://github.com/idontneedonetho/exp61" target="_blank">GitHub</a>
+      <a href="https://github.com/idontneedonetho/vae-guely-bytes" target="_blank">GitHub</a>
     </div>
   </header>
 
   <div id="progressWrap">
-    <div id="status">Fetching fp16 model (~286 MB, cached after first visit)…</div>
+    <div id="status">Fetching fp16 model (~285 MB, cached after first visit)…</div>
     <div id="progressBar"><div id="progressFill"></div></div>
   </div>
 
@@ -121,7 +127,11 @@
 
   <div class="composer">
     <form id="form">
-      <input id="input" type="text" placeholder="Message exp8 (4B preview)…" autocomplete="off" disabled />
+      <select id="toolMode" title="Agent tools (Wikipedia search + calculator)">
+        <option value="on" selected>Tools: ON</option>
+        <option value="off">Chat only</option>
+      </select>
+      <input id="input" type="text" placeholder="Ask Exp8-135M anything (or try: Use the calculator for 237+86)…" autocomplete="off" disabled />
       <button id="send" class="primary" type="submit" disabled>Send</button>
       <button id="stop" class="stop" type="button">Stop</button>
     </form>
@@ -135,9 +145,13 @@
       "./model/exp8_fp16.part2",
       "./model/exp8_fp16.part3",
     ];
-    const TOTAL_BYTES = 285957755;
-    const MAX_CONTEXT = 3840;
-    const MAX_REPLY_BYTES = 512;
+    const TOTAL_BYTES = 284914701;
+    const MAX_CONTEXT = 3584;
+    const MAX_REPLY_BYTES = 448;
+    const END_TAG = "<|end|>";
+    const ASSIST_TAG = "<|assistant|>\n";
+    const TOOL_TAG = "<|tool|>\n";
+    const SYSTEM_TOOLS = "<|system|>\nAvailable tools:\nsearch(query: string)\ncalculator(expression: string)\n<|end|>";
 
     const statusEl = document.getElementById("status");
     const progressWrap = document.getElementById("progressWrap");
@@ -147,33 +161,38 @@
     const chatEl = document.getElementById("chat");
     const formEl = document.getElementById("form");
     const inputEl = document.getElementById("input");
+    const toolModeEl = document.getElementById("toolMode");
     const sendEl = document.getElementById("send");
     const stopEl = document.getElementById("stop");
     const resetBtn = document.getElementById("resetBtn");
 
     const enc = new TextEncoder();
     const dec = new TextDecoder("utf-8", { fatal: false });
+    const END_BYTES = Array.from(enc.encode(END_TAG));
     let session = null;
     let busy = false;
     let stopRequested = false;
-    let history = [];
+    let turns = []; // array of Harmony segments ("<|user|>\n...\n<|end|>", etc.)
 
     const nextFrame = () => new Promise(r => requestAnimationFrame(() => setTimeout(r, 0)));
 
     function addMsg(cls, text = "") {
       const div = document.createElement("div");
       div.className = `msg ${cls}`;
-      div.textContent = text;
+      if (text) div.textContent = text;
       chatEl.appendChild(div);
       chatEl.scrollTop = chatEl.scrollHeight;
       return div;
     }
 
     function setThinking(el) {
-      el.innerHTML = '<div class="dots"><span></span><span></span><span></span></div>';
+      const wrap = document.createElement("div");
+      wrap.className = "dots";
+      for (let i = 0; i < 3; i++) wrap.appendChild(document.createElement("span"));
+      el.replaceChildren(wrap);
     }
 
-    // Greedy argmax (T=0.0) — matches eval_slm_benchmarks.py.
+    // Pure greedy argmax (T=0.0, zero repetition_penalty/top_p crutches).
     function sampleLogits(logits) {
       let best = 0, bv = -Infinity;
       for (let i = 0; i < logits.length; i++) {
@@ -182,10 +201,151 @@
       return best;
     }
 
+    function endsWithTag(arr, tagBytes) {
+      if (arr.length < tagBytes.length) return false;
+      const start = arr.length - tagBytes.length;
+      for (let i = 0; i < tagBytes.length; i++) {
+        if (arr[start + i] !== tagBytes[i]) return false;
+      }
+      return true;
+    }
+
+    function hasTripleClauseRepeat(text) {
+      if (text.length < 48) return false;
+      return /(.{12,})\1\1/s.test(text);
+    }
+
+    // Safe recursive-descent arithmetic parser for calculator(expression) — no dynamic code execution.
+    function evalArithmetic(expr) {
+      const s = String(expr || "").replace(/\^/g, "**").replace(/\s+/g, "");
+      if (!s || !/^[0-9.+\-*/%()]+$/.test(s)) throw new Error("unsupported expression");
+      let i = 0;
+      function parseExpr() {
+        let v = parseTerm();
+        while (i < s.length && (s[i] === "+" || s[i] === "-")) {
+          const op = s[i++];
+          const r = parseTerm();
+          v = op === "+" ? v + r : v - r;
+        }
+        return v;
+      }
+      function parseTerm() {
+        let v = parsePow();
+        while (i < s.length && (s[i] === "*" || s[i] === "/" || s[i] === "%")) {
+          if (s[i] === "*" && s[i + 1] === "*") break;
+          const op = s[i++];
+          const r = parsePow();
+          if ((op === "/" || op === "%") && r === 0) throw new Error("division by zero");
+          v = op === "*" ? v * r : (op === "/" ? v / r : v % r);
+        }
+        return v;
+      }
+      function parsePow() {
+        let v = parseUnary();
+        if (s[i] === "*" && s[i + 1] === "*") {
+          i += 2;
+          v = Math.pow(v, parsePow());
+        }
+        return v;
+      }
+      function parseUnary() {
+        if (s[i] === "+") { i++; return parseUnary(); }
+        if (s[i] === "-") { i++; return -parseUnary(); }
+        return parsePrimary();
+      }
+      function parsePrimary() {
+        if (s[i] === "(") {
+          i++;
+          const v = parseExpr();
+          if (s[i] !== ")") throw new Error("missing ')'");
+          i++;
+          return v;
+        }
+        const m = /^[0-9]*\.?[0-9]+/.exec(s.slice(i));
+        if (!m) throw new Error("expected number");
+        i += m[0].length;
+        return Number(m[0]);
+      }
+      const out = parseExpr();
+      if (i !== s.length || !Number.isFinite(out)) throw new Error("invalid result");
+      return Number.isInteger(out) ? String(out) : String(Number(out.toPrecision(12)));
+    }
+
+    async function runWikiSearch(query) {
+      const q = String(query || "").trim();
+      if (!q) return "No query provided.";
+      const searchUrl = `https://en.wikipedia.org/w/api.php?action=query&list=search&srsearch=${encodeURIComponent(q)}&srlimit=1&format=json&origin=*`;
+      const sRes = await fetch(searchUrl);
+      if (!sRes.ok) throw new Error(`search HTTP ${sRes.status}`);
+      const sJson = await sRes.json();
+      const hit = sJson?.query?.search?.[0];
+      if (!hit) return `No Wikipedia article found for "${q}".`;
+      const sumUrl = `https://en.wikipedia.org/api/rest_v1/page/summary/${encodeURIComponent(hit.title)}`;
+      const pRes = await fetch(sumUrl);
+      if (!pRes.ok) throw new Error(`summary HTTP ${pRes.status}`);
+      const pJson = await pRes.json();
+      const extract = String(pJson.extract || "").slice(0, 420).trim();
+      const pageUrl = pJson?.content_urls?.desktop?.page || `https://en.wikipedia.org/wiki/${encodeURIComponent(hit.title)}`;
+      return `${extract}\nSource: ${pageUrl}`;
+    }
+
+    async function executeToolCall(rawJson) {
+      const call = JSON.parse(rawJson);
+      const name = call?.name;
+      const args = call?.arguments || {};
+      if (name === "calculator") {
+        const res = evalArithmetic(args.expression);
+        return { label: `calculator(${JSON.stringify(args.expression)}) → ${res}`, result: res };
+      }
+      if (name === "search") {
+        const res = await runWikiSearch(args.query);
+        const preview = res.split("\n")[0].slice(0, 96);
+        return { label: `search(${JSON.stringify(args.query)}) → ${preview}…`, result: res };
+      }
+      throw new Error(`unknown tool: ${name}`);
+    }
+
+    function buildPrompt(useTools, forceAssistant) {
+      const sys = useTools ? SYSTEM_TOOLS : "";
+      const tail = forceAssistant ? ASSIST_TAG : "";
+      while (turns.length > 1 && enc.encode(sys + turns.join("") + tail).length > MAX_CONTEXT) {
+        turns.shift();
+      }
+      return sys + turns.join("") + tail;
+    }
+
+    async function decodeSegment(promptStr, maxBytes, onText, tStart, byteCounter) {
+      const ids = Array.from(enc.encode(promptStr), b => BigInt(b));
+      const outBytes = [];
+      for (let step = 0; step < maxBytes; step++) {
+        if (stopRequested) break;
+        const tensor = new ort.Tensor("int64", BigInt64Array.from(ids), [1, ids.length]);
+        const out = await session.run({ input_ids: tensor });
+        const next = sampleLogits(out.logits.data);
+        ids.push(BigInt(next));
+        if (next === 0) break;
+        outBytes.push(next);
+        byteCounter.n += 1;
+        const done = endsWithTag(outBytes, END_BYTES);
+        const viewBytes = done ? outBytes.slice(0, outBytes.length - END_BYTES.length) : outBytes;
+        const decoded = dec.decode(new Uint8Array(viewBytes));
+        if (onText) onText(decoded, done);
+        const elapsed = (performance.now() - tStart) / 1000;
+        if (elapsed > 0.1) speedBadge.textContent = `${(byteCounter.n / elapsed).toFixed(1)} B/s`;
+        chatEl.scrollTop = chatEl.scrollHeight;
+        if (done || hasTripleClauseRepeat(decoded)) break;
+        await nextFrame();
+      }
+      const cleanBytes = endsWithTag(outBytes, END_BYTES)
+        ? outBytes.slice(0, outBytes.length - END_BYTES.length)
+        : outBytes;
+      return dec.decode(new Uint8Array(cleanBytes));
+    }
+
     resetBtn.addEventListener("click", () => {
       if (busy) stopRequested = true;
-      history = [];
-      chatEl.innerHTML = "";
+      turns = [];
+      chatEl.replaceChildren();
       speedBadge.style.display = "none";
     });
     stopEl.addEventListener("click", () => { stopRequested = true; });
@@ -261,7 +421,6 @@
       const q = inputEl.value.trim();
       if (!q || !session || busy) return;
 
-      // 1. Update UI immediately BEFORE running any inference
       busy = true;
       stopRequested = false;
       inputEl.value = "";
@@ -274,40 +433,71 @@
       setThinking(botEl);
       await nextFrame();
 
-      // 2. Build rolling context (up to 3840 bytes)
-      history.push(`User: ${q}`);
-      let prompt = `${history.join("\n")}\nAssistant:`;
-      while (enc.encode(prompt).length > MAX_CONTEXT && history.length > 1) {
-        history.shift();
-        prompt = `${history.join("\n")}\nAssistant:`;
-      }
+      const useTools = toolModeEl.value === "on";
+      turns.push(`<|user|>\n${q}\n<|end|>`);
 
-      const ids = Array.from(enc.encode(prompt), b => BigInt(b));
-      const plen = ids.length;
-      const outBytes = [];
       const tStart = performance.now();
+      const byteCounter = { n: 0 };
       speedBadge.style.display = "inline-block";
       speedBadge.textContent = "thinking…";
 
-      try {
-        for (let step = 0; step < MAX_REPLY_BYTES; step++) {
-          if (stopRequested) break;
-          const tensor = new ort.Tensor("int64", BigInt64Array.from(ids), [1, ids.length]);
-          const out = await session.run({ input_ids: tensor });
-          const next = sampleLogits(out.logits.data);
-          ids.push(BigInt(next));
-          if ((next === 0 || next === 10) && ids.length > plen + 8) break;
-          outBytes.push(next);
-          botEl.textContent = dec.decode(new Uint8Array(outBytes)).trimStart() || " ";
-          const elapsed = (performance.now() - tStart) / 1000;
-          if (elapsed > 0.1) speedBadge.textContent = `${(outBytes.length / elapsed).toFixed(1)} B/s`;
-          chatEl.scrollTop = chatEl.scrollHeight;
-          // Yield to browser paint loop so Safari stays responsive & Stop button works
-          await nextFrame();
+      const toolLogs = [];
+      function renderBot(bodyText) {
+        botEl.replaceChildren();
+        if (toolLogs.length) {
+          const tl = document.createElement("div");
+          tl.className = "tool-log";
+          tl.textContent = toolLogs.join("\n");
+          botEl.appendChild(tl);
         }
-        const reply = dec.decode(new Uint8Array(outBytes)).trim();
-        if (reply) history.push(`Assistant: ${reply}`);
-        else if (!outBytes.length) botEl.textContent = "(empty)";
+        const span = document.createElement("span");
+        span.textContent = bodyText;
+        botEl.appendChild(span);
+      }
+
+      try {
+        let finalReply = "";
+        for (let hop = 0; hop < (useTools ? 3 : 1); hop++) {
+          if (stopRequested) break;
+          const forceAssist = !useTools || hop >= 2;
+          const promptStr = buildPrompt(useTools, forceAssist);
+          const rawSeg = await decodeSegment(promptStr, MAX_REPLY_BYTES, (partial) => {
+            let clean = partial;
+            if (clean.startsWith(ASSIST_TAG)) clean = clean.slice(ASSIST_TAG.length);
+            else if (clean.startsWith("<|assistant|>")) clean = clean.replace(/^<\|assistant\|>\s*/, "");
+            else if (clean.startsWith("<|tool|>")) clean = `Calling tool…\n${clean.replace(/^<\|tool\|>\s*/, "")}`;
+            renderBot(clean.replace(/<\|end\|>.*$/s, "").trimStart() || " ");
+          }, tStart, byteCounter);
+
+          const trimmed = rawSeg.trim();
+          if (useTools && !forceAssist && trimmed.startsWith("<|tool|>")) {
+            const jsonBody = trimmed.replace(/^<\|tool\|>\s*/, "").trim();
+            turns.push(`<|tool|>\n${jsonBody}\n<|end|>`);
+            try {
+              const execRes = await executeToolCall(jsonBody);
+              toolLogs.push(`🔧 ${execRes.label}`);
+              renderBot("Reading tool result…");
+              turns.push(`<|tool_result|>\n${execRes.result}\n<|end|>`);
+              continue;
+            } catch (toolErr) {
+              toolLogs.push(`⚠ tool error: ${toolErr.message}`);
+              turns.push(`<|tool_result|>\nError: ${toolErr.message}\n<|end|>`);
+              continue;
+            }
+          }
+
+          finalReply = forceAssist
+            ? trimmed
+            : trimmed.replace(/^<\|assistant\|>\s*/, "").trim();
+          break;
+        }
+
+        if (finalReply) {
+          renderBot(finalReply);
+          turns.push(`<|assistant|>\n${finalReply}\n<|end|>`);
+        } else if (!toolLogs.length) {
+          botEl.textContent = "(empty)";
+        }
       } catch (err) {
         botEl.textContent = `[runtime error: ${err.message}]`;
       }

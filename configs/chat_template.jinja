@@ -1,0 +1,44 @@
+{%- if tools -%}
+<|system|>
+Available tools:
+{%- for t in tools %}
+{{ t }}
+{%- endfor %}
+<|end|>
+{%- endif -%}
+{%- for message in messages -%}
+{%- if message['role'] == 'system' -%}
+<|system|>
+{{ message['content'].strip() }}
+<|end|>
+{%- elif message['role'] == 'user' -%}
+<|user|>
+{{ message['content'].strip() }}
+<|end|>
+{%- elif message['role'] == 'tool' -%}
+<|tool_result|>
+{{ message['content'].strip() }}
+<|end|>
+{%- elif message['role'] == 'assistant' -%}
+{%- if message.get('thought') -%}
+<|thought|>
+{{ message['thought'].strip() }}
+<|end|>
+{%- endif -%}
+{%- if message.get('tool_calls') -%}
+{%- for call in message['tool_calls'] -%}
+<|tool|>
+{{ call }}
+<|end|>
+{%- endfor -%}
+{%- endif -%}
+{%- if message.get('content') -%}
+<|assistant|>
+{{ message['content'].strip() }}
+<|end|>
+{%- endif -%}
+{%- endif -%}
+{%- endfor -%}
+{%- if add_generation_prompt -%}
+<|assistant|>
+{%- endif -%}

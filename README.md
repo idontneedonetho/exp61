@@ -2,62 +2,51 @@
 
 Small language models I train from scratch on raw UTF-8 bytes (`vocab=256`). There is no BPE or WordPiece tokenizer — they read and write bytes directly. Each experiment lives on its own branch (`exp6.1`, `exp8`, ...).
 
-## Partial release: `exp8 @ 4B` bytes (~1.0B tokens eq.)
+## Current release: `Exp8-135M` (v5 distilled + tool-calling, branch `exp8`)
 
-Full `170.98B`-byte (`~42.7B` tok eq.) pretraining for **`exp8`** is still running, so this is an early snapshot taken at **4B bytes (~1.0B tokens equivalent)** — **5.2x less data** than `exp6.1` (`21B` bytes), yet it already sweeps `exp6.1` **5-for-5** (`47.00%` MC mean vs `45.13%`, and `62.05%` BoolQ vs SmolLM2-135M's `58.6%`).
+**Try it right in your browser (no download, WebGPU/WASM + live Wikipedia search & calculator tools):** **[Chat with Exp8-135M (v5)](https://idontneedonetho.github.io/vae-guely-bytes/)** *(~285 MB fp16 ONNX — multi-length `fp16`↔`ONNX` parity verified; zero server cost).*
 
-Under the hood, `exp8` (`135M`) uses a tighter `S=2` causal Byte-Patch VAE (`z=256`), an 8-layer wide trunk (`d=1024`), and a **Rectified Flow-Matching head (`LatentFlowHead`)** with dynamic test-time refinement steps (`0–4` Euler steps). After pretraining to `4B` bytes, I blended three post-training runs (`0.50` SFT+GRPO, `0.25` DPO, `0.25` SimPO).
+`Exp8-135M` (`134,983,352` params) uses an `S=2` causal Byte-Patch VAE (`z=256`), an 8-layer wide MLA+CLA trunk (`d=1024`), and a **Rectified Flow-Matching head (`LatentFlowHead`)**. Pretraining stopped at `33.3B` processed bytes over an initial `4.45B`-byte slice (`~1.1B` tokens equivalent, repeated `7.5×` — **`Exp9-134M`** is now pretraining on the full `170.45B`-byte pool with H-Net dynamic patching and 3:1 Gated DeltaNet).
 
-![exp8 @ 4B Preview vs exp6.1](assets/exp8_4b_benchmarks.png)
+Post-training (`v5`) ran end-to-end without training on benchmark distributions:
+1. **Single sequence-distillation pass** (`50,000` screened [Smol-SmolTalk](https://huggingface.co/datasets/HuggingFaceTB/smol-smoltalk) + [GroundInstruct](https://huggingface.co/datasets/TinyNX/GroundInstruct) trajectories + `6,000` deterministic tool/state exercises, 13-gram decontaminated against all 5 benchmark splits, mixed with `25%` natural-text replay by supervised bytes).
+2. **Anchored preference alignment** (APO-zero & SimPO from frozen Stage 1 on [UltraFeedback](https://huggingface.co/datasets/argilla/ultrafeedback-binarized-preferences-cleaned), plus anti-loop DPO and 600-group verifiable GRPO with full 256-byte KL anchoring). Held-out non-benchmark selection picked the **APO** checkpoint (`selected.pt`).
 
-**Try it right in your browser (no download, WebGPU/WASM):** **[Chat with exp8 (4B preview)](https://idontneedonetho.github.io/vae-guely-bytes/)** *(~286 MB fp16 preview — exact `fp32`↔`fp16`↔`ONNX` parity verified; run `python chat.py` locally for full precision).*
+![Exp8-135M v5 Official lm-eval Benchmarks](assets/exp8_v5_benchmarks_okabe_ito.png)
+
+### Official `lm-eval-harness` (`0.4.12`, 0-shot, full 18,793-question splits) & Blind Tool Eval
+
+| Benchmark / Suite | Split Size | Metric | Exp8-135M (v5) | Notes |
+|---|---:|---|---:|---|
+| **ARC-Easy** | 2,376 | `acc_norm` / `acc` | `33.88%` / `37.75%` | Official `lm-eval` |
+| **PIQA** | 1,838 | `acc_norm` / `acc` | `56.47%` / `56.80%` | Official `lm-eval` |
+| **HellaSwag** | 10,042 | `acc_norm` / `acc` | `29.65%` / `27.81%` | Official `lm-eval` |
+| **WinoGrande** | 1,267 | `acc` | **`52.41%`** | Ties GPT-2 124M (`52.4%`), beats Pythia-160M (`51.0%`) |
+| **BoolQ** | 3,270 | `acc` | `47.77%` | Official `lm-eval` |
+| **Blind Tool Calls** | 40 | exact JSON + answer | **`39 / 40` (`97.5%`)** | Unforced `<|tool|>` tag + schema + grounded reply |
+| **Blind Multi-Turn & Math** | 120 | exact match | **`91 / 120` (`75.8%`)** | Includes 20/20 state corrections & 20/20 calc |
+
+Because `Exp8-135M` only saw a `4.45B`-byte unique pretraining slice (`~53×` smaller than TinyNX's `59B` tokens and `~1,800×` smaller than SmolLM2's `2T` tokens), the browser UI pairs the byte model with client-side **`search(query)`** (Wikipedia REST API) and **`calculator(expression)`** tools using the exact Harmony `<|tool|>` / `<|tool_result|>` loop it was distilled on.
+
+---
 
 ## Previous release: `exp6.1` (branch `exp6.1`)
 
-A small (149M) language model I trained from scratch on raw UTF-8 bytes. It only saw **21B bytes (~5.2B tokens equivalent)**, which is **4.6x less text** than Supra2.6/2.7 (24B tokens), **11x less** than TinyNX (59B tokens), and **380x less** than SmolLM2 (2T tokens).
+A 149M byte-level model trained from scratch on **21B bytes (~5.2B tokens equivalent)** using fixed 4-byte causal VAE patches (`z=256`) and a 12-layer attention trunk (`d=768`), blended across three post-training runs (`0.50` SFT+GRPO, `0.25` DPO, `0.25` SimPO).
 
-Under the hood it groups bytes into patches of 4 with a small causal VAE (`z=256`) and runs them through a 12-layer attention trunk (`d=768`). After pretraining on 21B bytes, I blended three post-training runs into one checkpoint (`0.50` SFT+GRPO, `0.25` DPO, `0.25` SimPO).
+![exp6.1 Benchmark chart](assets/exp61_benchmarks_v3.png)
 
-![Benchmark chart](assets/exp61_benchmarks_v3.png)
-
-## Numbers
-
-Tested zero-shot on 18,793 questions with `eval_slm_benchmarks.py`:
-
-| Model | Training Data | ARC-Easy | PIQA | HellaSwag | WinoGrande | BoolQ | Avg |
-|---|---|---:|---:|---:|---:|---:|---:|
-| **exp61 (149M)** | **21B bytes (~5.2B tok eq.)** | 32.8% | 55.0% | 28.4% | 49.6% | **59.9%** | 45.1% |
-| Supra2.7-M3-102M | 24B tok (~96B bytes) | 47.4% | 63.1% | 36.1% | 52.6% | — | — |
-| Supra2.6-Pro-85M | 24B tok (~96B bytes) | 54.0% | 65.5% | 41.2% | 53.1% | — | — |
-| TinyNX-145M | 59B tok (~236B bytes) | 56.3% | 66.1% | 42.3% | — | — | — |
-| SmolLM2-135M | 2,000B tok (~8,000B bytes) | 50.7% | 64.9% | 42.1% | 53.0% | 58.6% | — |
-
-Because 1 token is roughly 4 UTF-8 bytes, the other models in this chart saw far more text than `exp61` (and use whole-word BPE tokens instead of raw bytes). Even with 380x less data, `exp61` still cleared SmolLM2-135M on BoolQ (`59.9%` vs `58.6%`), and the 3-way blend beat every single run I trained on its own (`44.6%` SFT+GRPO, `44.3%` DPO, `45.0%` 2-way soup, `45.0%` SimPO).
-
-## Run it
-
-The easiest way is right in your browser (no download, runs locally via WebGPU/WASM): **[Chat with exp61](https://idontneedonetho.github.io/exp61/)** *(fp16 browser preview — run `python chat.py` locally in bf16/fp32 for sharpest answers)*
-
-To run it locally instead, all you need is PyTorch.
+## Run locally with PyTorch
 
 ```bash
-git clone https://github.com/idontneedonetho/exp61.git
-cd exp61
+git clone https://github.com/idontneedonetho/vae-guely-bytes.git
+cd vae-guely-bytes
 pip install -r requirements.txt
 
-# Grab the 570 MB checkpoint
-curl -L -o exp61.pt https://github.com/idontneedonetho/exp61/releases/download/v1.0.0/exp61.pt
-
-# Chat (picks CUDA, Apple MPS, or CPU automatically)
-python chat.py
+# Interactive Harmony CLI chat (auto-picks CUDA, Apple MPS, or CPU)
+python chat.py --ckpt path/to/selected.pt
 ```
 
-One-shot prompt:
+### Dataset Attribution
 
-```bash
-python chat.py --prompt $'User: What is the capital of France?\nAssistant:'
-```
-
-## Caveats
-
-It only saw 21B bytes (~5.2B tokens equivalent). It is fun to poke at and does surprisingly well on BoolQ and basic recall, but do not expect solid multi-step math or code out of it.
+`Exp8-135M (v5)` post-training includes trajectories adapted from [HuggingFaceTB/smol-smoltalk](https://huggingface.co/datasets/HuggingFaceTB/smol-smoltalk) (Apache-2.0), [TinyNX/GroundInstruct](https://huggingface.co/datasets/TinyNX/GroundInstruct) (CC BY-SA 4.0, Wikipedia-grounded search/calculator trajectories), and [argilla/ultrafeedback-binarized-preferences-cleaned](https://huggingface.co/datasets/argilla/ultrafeedback-binarized-preferences-cleaned) (MIT).

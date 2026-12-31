@@ -265,7 +265,32 @@ class LocalWindowAttention(nn.Module):
         q = apply_rope(q, cos, sin)
         k = apply_rope(k, cos, sin)
 
-        if L <= W:
+        if torch.onnx.is_in_onnx_export():
+            pad_r = (W - (L % W)) % W
+            q = F.pad(q, (0, 0, 0, pad_r))
+            k = F.pad(k, (0, 0, 0, pad_r))
+            v = F.pad(v, (0, 0, 0, pad_r))
+            L_pad = q.size(2)
+            nb = L_pad // W
+            q_blk = q.view(B, nh, nb, W, hd)
+            k_blk = k.view(B, nh, nb, W, hd)
+            v_blk = v.view(B, nh, nb, W, hd)
+            k_prev = torch.cat([torch.zeros_like(k_blk[:, :, :1]), k_blk[:, :, :-1]], dim=2)
+            v_prev = torch.cat([torch.zeros_like(v_blk[:, :, :1]), v_blk[:, :, :-1]], dim=2)
+            k_win = torch.cat([k_prev, k_blk], dim=3)
+            v_win = torch.cat([v_prev, v_blk], dim=3)
+            allow_first, allow_mid = self._get_masks(W, q.device)
+            scale = hd ** -0.5
+            scores = torch.matmul(q_blk.float(), k_win.float().transpose(-2, -1)) * scale
+            # WebGPU-safe dynamic mask for all nb >= 1 (avoids 0-sized expand when nb == 1).
+            mask_cat = torch.cat([
+                allow_first[None, :, :],
+                allow_mid[None, :, :].expand(nb, W, 2 * W),
+            ], dim=0)[:nb][None, None, :, :, :]
+            scores = scores.masked_fill(~mask_cat, -1e9)
+            probs = F.softmax(scores, dim=-1).to(v_win.dtype)
+            attn = torch.matmul(probs, v_win).reshape(B, nh, L_pad, hd)[:, :, :L, :]
+        elif L <= W:
             attn = F.scaled_dot_product_attention(q, k, v, is_causal=True)
         else:
             pad_r = (-L) % W
@@ -328,13 +353,53 @@ class LocalWindowAttention(nn.Module):
         k = apply_rope(k, cos, sin)
 
         if kv_cache is not None:
-            k_all = torch.cat([kv_cache[0], k], dim=2)[:, :, -W:, :]
-            v_all = torch.cat([kv_cache[1], v], dim=2)[:, :, -W:, :]
             if L == 1:
+                k_all = torch.cat([kv_cache[0], k], dim=2)[:, :, -W:, :]
+                v_all = torch.cat([kv_cache[1], v], dim=2)[:, :, -W:, :]
                 attn = F.scaled_dot_product_attention(q, k_all, v_all, is_causal=False)
+                new_cache = (k_all.detach(), v_all.detach())
             else:
-                raise ValueError("LocalWindowAttention.forward_cached expects L=1 when kv_cache is populated")
-            new_cache = (k_all.detach(), v_all.detach())
+                past_len = min(W, kv_cache[0].size(2))
+                k_past = kv_cache[0][:, :, -past_len:, :]
+                v_past = kv_cache[1][:, :, -past_len:, :]
+                pad_l = W - past_len
+                k_init = F.pad(k_past, (0, 0, pad_l, 0)) if pad_l else k_past
+                v_init = F.pad(v_past, (0, 0, pad_l, 0)) if pad_l else v_past
+                pad_r = (-L) % W
+                q_p = F.pad(q, (0, 0, 0, pad_r)) if pad_r else q
+                k_p = F.pad(k, (0, 0, 0, pad_r)) if pad_r else k
+                v_p = F.pad(v, (0, 0, 0, pad_r)) if pad_r else v
+                L_pad = q_p.size(2)
+                nb = L_pad // W
+                q_blk = q_p.view(B, nh, nb, W, hd)
+                k_blk = k_p.view(B, nh, nb, W, hd)
+                v_blk = v_p.view(B, nh, nb, W, hd)
+                k_prev = torch.cat([k_init.unsqueeze(2), k_blk[:, :, :-1]], dim=2)
+                v_prev = torch.cat([v_init.unsqueeze(2), v_blk[:, :, :-1]], dim=2)
+                k_win = torch.cat([k_prev, k_blk], dim=3)
+                v_win = torch.cat([v_prev, v_blk], dim=3)
+                _, allow_mid = self._get_masks(W, q.device)
+                r_idx = torch.arange(W, device=q.device)[:, None]
+                c_idx = torch.arange(2 * W, device=q.device)[None, :]
+                allow_0 = (c_idx >= pad_l) & (c_idx > r_idx) & (c_idx <= (W + r_idx))
+                if nb == 1:
+                    mask = allow_0[None, None, None, :, :]
+                else:
+                    mask = torch.cat([
+                        allow_0[None, :, :],
+                        allow_mid[None, :, :].expand(nb - 1, W, 2 * W),
+                    ], dim=0)[None, None, :, :, :]
+                scale = hd ** -0.5
+                if q_blk.dtype == torch.bfloat16:
+                    scores = torch.matmul(q_blk, k_win.transpose(-2, -1)).float() * scale
+                else:
+                    scores = torch.matmul(q_blk.float(), k_win.float().transpose(-2, -1)) * scale
+                scores = scores.masked_fill(~mask, -1e9)
+                probs = F.softmax(scores, dim=-1).to(v_win.dtype)
+                attn = torch.matmul(probs, v_win).reshape(B, nh, L_pad, hd)[:, :, :L, :]
+                k_tail = torch.cat([k_past, k], dim=2)[:, :, -W:, :]
+                v_tail = torch.cat([v_past, v], dim=2)[:, :, -W:, :]
+                new_cache = (k_tail.detach(), v_tail.detach())
         else:
             new_cache = (k[:, :, -W:, :].detach(), v[:, :, -W:, :].detach())
             if L <= W:
@@ -624,7 +689,7 @@ class DynamicBytePatchVAE(nn.Module):
             "byte_offset": byte_offset,
             "ste_conf": ste_conf,
             "ratio_loss": ratio_loss,
-            "boundary_rate": float(b_eff.float().mean().detach()),
+            "boundary_rate": b_eff.float().mean().detach(),
         }
         return z, mu, lv, kld_per_byte, aux
 
@@ -701,6 +766,7 @@ class EpisodicZMemory(nn.Module):
         self.top_k = int(top_k)
         self.register_buffer("keys", torch.zeros(max_slots, latent_dim), persistent=True)
         self.register_buffer("vals", torch.zeros(max_slots, latent_dim), persistent=True)
+        self.register_buffer("boredom", torch.zeros(max_slots), persistent=True)
         self.register_buffer("count", torch.zeros((), dtype=torch.long), persistent=True)
         self.register_buffer("ptr", torch.zeros((), dtype=torch.long), persistent=True)
         self.gate = nn.Parameter(torch.tensor(0.0))
@@ -715,23 +781,34 @@ class EpisodicZMemory(nn.Module):
             idx = int(self.ptr.item()) % self.max_slots
             self.keys[idx].copy_(k[i])
             self.vals[idx].copy_(v[i])
+            self.boredom[idx] = 0.0
             self.ptr.add_(1)
             if self.count.item() < self.max_slots:
                 self.count.add_(1)
 
-    def forward(self, z):
+    @torch.no_grad()
+    def update_boredom(self, indices, helped: bool, decay: float = 0.05):
+        """#4 Forgetting Curriculum: boost slots that cut byte loss, decay/penalize dead hits."""
+        delta = -decay if helped else decay
+        flat = indices.reshape(-1)
+        for i in flat.tolist():
+            if 0 <= i < self.max_slots:
+                self.boredom[i] = float(torch.clamp(self.boredom[i] + delta, 0.0, 2.0))
+
+    def forward(self, z, return_idx: bool = False):
         # z: (B, C, latent_dim). Returns z + gate * retrieved_val (no-op when empty or gate=0).
         c = int(self.count.item())
         if c == 0:
-            return z
+            return (z, None) if return_idx else z
         k_use = min(self.top_k, c)
         qn = F.normalize(z.float(), dim=-1)
         bank_k = self.keys[:c]
-        sim = torch.matmul(qn, bank_k.T)  # (B, C, c)
+        sim = torch.matmul(qn, bank_k.T) - 0.15 * self.boredom[:c].view(1, 1, -1)  # (B, C, c)
         top_sim, top_idx = torch.topk(sim, k_use, dim=-1)
         w = F.softmax(top_sim * 10.0, dim=-1)
         retrieved = (self.vals[top_idx] * w.unsqueeze(-1)).sum(dim=-2)
-        return z + self.gate.to(z.dtype) * retrieved.to(z.dtype)
+        out = z + self.gate.to(z.dtype) * retrieved.to(z.dtype)
+        return (out, top_idx) if return_idx else out
 
 
 class LatentJevController(nn.Module):
@@ -830,4 +907,23 @@ class LatentFlowHead(nn.Module):
         for s in range(int(steps)):
             t = torch.full((B, C, 1), s * dt, device=h_cond.device, dtype=torch.float32)
             z = z + dt * self.velocity(h_cond, z, t)
+        return z.to(h.dtype)
+
+    @torch.no_grad()
+    def sample_dynamic(self, h, max_steps=4, tol=0.05, init_z=None, generator=None):
+        """Adaptive rectified-flow denoising: runs up to max_steps Euler steps and
+        stops early as soon as the max latent delta norm falls below tol."""
+        h_cond = self.cond_proj(self.cond_norm(h)).float()
+        B, C, _ = h_cond.shape
+        if init_z is None:
+            z = torch.zeros(B, C, self.latent_dim, device=h_cond.device, dtype=torch.float32)
+        else:
+            z = init_z.float().clone()
+        dt = 1.0 / max(1, int(max_steps))
+        for s in range(int(max_steps)):
+            t = torch.full((B, C, 1), s * dt, device=h_cond.device, dtype=torch.float32)
+            dz = dt * self.velocity(h_cond, z, t)
+            z = z + dz
+            if s >= 0 and dz.norm(dim=-1).max().item() < tol:
+                break
         return z.to(h.dtype)

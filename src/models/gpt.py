@@ -63,7 +63,8 @@ def make_mixer(name, cfg, idx=None):
         m = GatedDeltaNet(hidden_size=dim, num_heads=nh, num_kv_heads=kv, mode="chunk",
                           conv_size=cfg.get("gdn_conv", 4), expand_k=cfg.get("gdn_expand_k", 0.75),
                           expand_v=cfg.get("gdn_expand_v", 1.5), use_mamba_gate=cfg.get("gdn_mamba_gate", True),
-                          use_residual=False, layer_idx=idx)
+                          use_residual=False, synesthesia_gate=bool(cfg.get("synesthesia_gate", False)),
+                          layer_idx=idx)
         m.rope = False
         return m
     raise ValueError(name)
@@ -153,7 +154,7 @@ class Block(nn.Module):
             x = x + self.ffn(self.norm2(x))
         return x, v0_out, c_kv_out, k_pe_out
 
-    def forward_cached(self, x, cos, sin, v0=None, shared_c_kv=None, shared_k_pe=None, state=None):
+    def forward_cached(self, x, cos, sin, v0=None, shared_c_kv=None, shared_k_pe=None, state=None, reset_mask=None, doc_ids=None):
         c_st = None if state is None else state["canon"]
         kv_st = None if state is None else state["kv"]
         xn = self.norm1(x)
@@ -161,9 +162,19 @@ class Block(nn.Module):
             c_out, c_st = self.canon.forward_cached(xn, c_st)
             xn = xn + c_out
         skv = (shared_c_kv, shared_k_pe) if shared_c_kv is not None else None
-        out, v0_out, (c_kv_out, k_pe_out), kv_st = self.mixer.forward_cached(xn, cos, sin, v0, skv, kv_st)
-        x = x + out
-        x = x + self.ffn(self.norm2(x))
+        if reset_mask is not None and hasattr(self.mixer, "synesthesia_gate"):
+            out, v0_out, (c_kv_out, k_pe_out), kv_st = self.mixer.forward_cached(xn, cos, sin, v0, skv, kv_st, reset_mask=reset_mask)
+        elif doc_ids is not None and isinstance(self.mixer, FullAttention):
+            out, v0_out, (c_kv_out, k_pe_out), kv_st = self.mixer.forward_cached(xn, cos, sin, v0, skv, kv_st, doc_ids=doc_ids)
+        else:
+            out, v0_out, (c_kv_out, k_pe_out), kv_st = self.mixer.forward_cached(xn, cos, sin, v0, skv, kv_st)
+        if self.res_alpha_attn is not None:
+            x = x + self.res_alpha_attn.to(out.dtype) * out
+            ffn_out = self.ffn(self.norm2(x))
+            x = x + self.res_alpha_ffn.to(ffn_out.dtype) * ffn_out
+        else:
+            x = x + out
+            x = x + self.ffn(self.norm2(x))
         return x, v0_out, c_kv_out, k_pe_out, {"canon": c_st, "kv": kv_st}
 
 
@@ -204,6 +215,9 @@ class LM(nn.Module):
                 # Learnable surprise sensitivity & threshold for dynamic per-patch latent thinking.
                 self.surprise_scale = nn.Parameter(torch.tensor(2.0))
                 self.surprise_thresh = nn.Parameter(torch.tensor(0.5))
+            if cfg.get("harmonic_error_proj", False):
+                # Harmonic (arXiv:2606.24650)-style causal prediction-error boost: amplifies patch-to-patch surprises.
+                self.harmonic_gate = nn.Parameter(torch.tensor(0.1))
             nn.init.normal_(self.think_down.weight, std=0.02)
             nn.init.normal_(self.think_up.weight, std=0.01)
             nn.init.normal_(self.think_step_emb, std=0.01)
@@ -238,6 +252,7 @@ class LM(nn.Module):
                     hash_buckets=cfg.get("ngram_hash_buckets", 16384),
                     orders=cfg.get("ngram_orders", [2, 3, 4]),
                 )
+                self.register_buffer("ngram_scale", torch.tensor(1.0))
             if float(cfg.get("jepa_weight", 0.0)) > 0.0 or cfg.get("surprise_gated_think", False):
                 # JEPA continuous latent world-model heads: predict 1-patch and 2-patch ahead VAE latents.
                 self.jepa_norm = RMSNorm(d)
@@ -427,30 +442,240 @@ class LM(nn.Module):
             h, v0, c_kv, k_pe = self._run_block(self.blocks[i], h, cos, sin, v0, c_kv, k_pe, ckpt)
         return self.norm(h)
 
-    def can_patch_cache(self):
+    def can_patch_cache(self, batch_size=None):
         return (
             bool(self.cfg.get("byte_patch_vae", False))
-            and not bool(self.cfg.get("dynamic_patch", False))
             and self.loop_repeats <= 1
             and self.latent_think_steps <= 1
             and not hasattr(self, "engram_table")
+            and not hasattr(self, "byte_stem")
             and all(hasattr(b.mixer, "forward_cached") for b in self.blocks)
         )
 
-    def _run_trunk_cached(self, h, device, trunk_state=None):
+    def _run_trunk_cached(self, h, device, trunk_state=None, reset_mask=None, doc_ids=None):
         pos_offset = 0 if trunk_state is None else trunk_state["pos"]
         blk_states = [None] * len(self.blocks) if trunk_state is None else trunk_state["blocks"]
         cos, sin = build_rope(h.size(1), self.rope_dim, self.cfg.get("rope_base", 10000), device, h.dtype, offset=pos_offset)
         v0 = c_kv = k_pe = None
         new_states = []
         for blk, bst in zip(self.blocks, blk_states):
-            h, v0, c_kv, k_pe, nst = blk.forward_cached(h, cos, sin, v0, c_kv, k_pe, bst)
+            h, v0, c_kv, k_pe, nst = blk.forward_cached(
+                h, cos, sin, v0, c_kv, k_pe, bst, reset_mask=reset_mask, doc_ids=doc_ids
+            )
             new_states.append(nst)
         return self.norm(h), {"pos": pos_offset + h.size(1), "blocks": new_states}
 
+    def _stream_dynamic_single(self, idx_1b, cache=None, max_total_chunks=None, return_all=False, episodic_mem=None):
+        """Incremental H-Net DynamicBytePatchVAE + trunk (GDN/Full/MLA) streaming for a single sequence (1, L_c)."""
+        idx_1b = idx_1b.long()
+        assert idx_1b.size(0) == 1
+        L_c = idx_1b.size(1)
+        device = idx_1b.device
+        dv = self.dynamic_vae
+
+        if cache is None:
+            pos = 0
+            emitted_chunks = 0
+            cur_doc_id = 0
+            cur_chunk_has_sep = False
+            ngram_state = enc_state = trunk_state = fusion_state = dec_state = None
+            router_prev_k = ent_prev_h = cur_trunk_local = None
+            cur_offset = 0
+        else:
+            pos = cache["pos"]
+            emitted_chunks = cache["emitted_chunks"]
+            cur_doc_id = cache["cur_doc_id"]
+            cur_chunk_has_sep = cache["cur_chunk_has_sep"]
+            ngram_state = cache["ngram_state"]
+            enc_state = cache["enc_state"]
+            trunk_state = cache["trunk_state"]
+            fusion_state = cache["fusion_state"]
+            dec_state = cache["dec_state"]
+            router_prev_k = cache["router_prev_k"]
+            ent_prev_h = cache["ent_prev_h"]
+            cur_trunk_local = cache["cur_trunk_local"]
+            cur_offset = cache["cur_offset"]
+
+        x = self.tok(idx_1b)
+        if hasattr(self, "ngram_emb"):
+            ng, ngram_state = self.ngram_emb.forward_cached(idx_1b, ngram_state)
+            ns = getattr(self, "ngram_scale", None)
+            if ns is not None:
+                ng = ng * ns.to(ng.dtype)
+            x = x + ng
+        h_enc, enc_state = self.local_enc.forward_cached(x, enc_state)
+
+        hn = dv.router_norm(h_enc)
+        q = F.normalize(dv.router_q(hn).float(), dim=-1, eps=1e-6)
+        k = F.normalize(dv.router_k(hn).float(), dim=-1, eps=1e-6)
+        prev_k = torch.zeros_like(k[:, :1, :]) if router_prev_k is None else router_prev_k.to(device=device, dtype=k.dtype)
+        k_prev = torch.cat([prev_k, k[:, :-1, :]], dim=1)
+        router_prev_k = k[:, -1:, :].detach()
+        cos_sim = (q * k_prev).sum(dim=-1)
+        p = torch.sigmoid(3.0 * (0.5 * (1.0 - cos_sim) - 0.5) + dv.router_bias.float())
+        b_raw = (p >= 0.5)
+        if dv.entropy_patcher is not None:
+            ep = dv.entropy_patcher
+            elogits = ep.byte_head(ep.norm(h_enc))
+            eprobs = F.softmax(elogits.float(), dim=-1)
+            ent = -(eprobs * torch.log(eprobs.clamp_min(1e-8))).sum(dim=-1)
+            p_ent = torch.zeros_like(ent[:, :1]) if ent_prev_h is None else ent_prev_h.to(device=device, dtype=ent.dtype)
+            delta_h = ent - torch.cat([p_ent, ent[:, :-1]], dim=1)
+            ent_prev_h = ent[:, -1:].detach()
+            b_ent = (ent > ep.global_thresh) | (delta_h > ep.delta_thresh)
+            if ep.max_patch > 0:
+                gpos = torch.arange(pos, pos + L_c, device=device).unsqueeze(0)
+                b_ent = b_ent | ((gpos % ep.max_patch) == 0)
+            b_raw = b_raw | b_ent
+        if pos == 0:
+            b_raw = b_raw.clone()
+            b_raw[:, 0] = True
+        if max_total_chunks is not None:
+            csum = emitted_chunks + b_raw.to(torch.int64).cumsum(dim=1)
+            b_eff = b_raw & (csum <= max_total_chunks)
+        else:
+            b_eff = b_raw
+
+        b_idx = b_eff[0].nonzero(as_tuple=False).flatten()
+        M = int(b_idx.numel())
+        use_doc_mask = bool(self.cfg.get("cross_doc_mask", False))
+        reset_mask = None
+        doc_ids = None
+        if use_doc_mask:
+            has_zero = bool((idx_1b == 0).any())
+            if not cur_chunk_has_sep and not has_zero:
+                if M > 0:
+                    doc_ids = torch.full((1, M), cur_doc_id, device=device, dtype=torch.long)
+            else:
+                rm_list = []
+                doc_list = []
+                for t_i, (is_b, is_z) in enumerate(zip(b_eff[0].tolist(), (idx_1b[0] == 0).tolist())):
+                    if is_b:
+                        rm = bool(cur_chunk_has_sep) if (pos + t_i > 0) else False
+                        if rm:
+                            cur_doc_id += 1
+                        cur_chunk_has_sep = bool(is_z)
+                        rm_list.append(rm)
+                        doc_list.append(cur_doc_id)
+                    elif is_z:
+                        cur_chunk_has_sep = True
+                if M > 0:
+                    if any(rm_list):
+                        reset_mask = torch.tensor([rm_list], device=device, dtype=torch.bool)
+                    doc_ids = torch.tensor([doc_list], device=device, dtype=torch.long)
+
+        if M > 0:
+            h_b = h_enc[:, b_idx, :]
+            stats = dv.to_stats(dv.vae_norm(h_b))
+            raw_mu, _ = stats.chunk(2, dim=-1)
+            z_new = 6.0 * torch.tanh(raw_mu / 6.0)
+            if episodic_mem is not None:
+                z_new = episodic_mem(z_new)
+            h_lat_new, trunk_state = self._run_trunk_cached(
+                self.latent_proj(z_new), device, trunk_state, reset_mask=reset_mask, doc_ids=doc_ids
+            )
+            flow_steps = int(self.cfg.get("flow_infer_steps", 0))
+            if flow_steps > 0 and hasattr(self, "latent_flow"):
+                flow_tol = float(self.cfg.get("flow_infer_tol", 0.05))
+                flow_alpha = float(self.cfg.get("flow_infer_alpha", 0.10))
+                z_ref = self.latent_flow.sample_dynamic(h_lat_new, max_steps=flow_steps, tol=flow_tol)
+                h_lat_new = h_lat_new + flow_alpha * self.latent_proj(z_ref)
+            new_tl = self.trunk_to_local(h_lat_new)
+            emitted_chunks += M
+
+            if cur_trunk_local is None:
+                pool = new_tl
+                local_cidx = b_eff.to(torch.long).cumsum(dim=1) - 1
+            else:
+                pool = torch.cat([cur_trunk_local, new_tl], dim=1)
+                local_cidx = b_eff.to(torch.long).cumsum(dim=1)
+            gathered = pool.gather(1, local_cidx.unsqueeze(-1).expand(1, L_c, pool.size(-1)))
+            starts = torch.cat([
+                torch.tensor([-(cur_offset + 1)], device=device, dtype=torch.long),
+                b_idx.to(torch.long),
+            ], dim=0)
+            byte_starts = starts[b_eff[0].to(torch.long).cumsum(dim=0)]
+            offsets = torch.arange(L_c, device=device, dtype=torch.long) - byte_starts
+            cur_offset = int(offsets[-1].item())
+            offsets_clamped = offsets.clamp(0, dv.max_offset - 1).unsqueeze(0)
+            cur_trunk_local = new_tl[:, -1:, :].detach()
+            aligned = gathered + dv.offset_emb(offsets_clamped).to(gathered.dtype)
+        else:
+            offsets = cur_offset + torch.arange(1, L_c + 1, device=device, dtype=torch.long)
+            cur_offset = int(offsets[-1].item())
+            offsets_clamped = offsets.clamp(0, dv.max_offset - 1).unsqueeze(0)
+            aligned = cur_trunk_local.expand(1, L_c, -1) + dv.offset_emb(offsets_clamped).to(cur_trunk_local.dtype)
+
+        if hasattr(self, "trunk_fusion_gate"):
+            dec_in, fusion_state = self.trunk_fusion_gate.forward_cached(h_enc, aligned, fusion_state)
+        else:
+            dec_in = h_enc + aligned
+        h_dec, dec_state = self.local_dec.forward_cached(dec_in, dec_state)
+        if return_all:
+            logits = self._apply_logits_cap(self.head(self.out_norm(h_dec)))
+        else:
+            logits = self._apply_logits_cap(self.head(self.out_norm(h_dec[:, -1:, :]))).squeeze(1)
+
+        new_cache = {
+            "dynamic": True,
+            "pos": pos + L_c,
+            "emitted_chunks": emitted_chunks,
+            "cur_doc_id": cur_doc_id,
+            "cur_chunk_has_sep": cur_chunk_has_sep,
+            "ngram_state": ngram_state,
+            "enc_state": enc_state,
+            "trunk_state": trunk_state,
+            "fusion_state": fusion_state,
+            "dec_state": dec_state,
+            "router_prev_k": router_prev_k,
+            "ent_prev_h": ent_prev_h,
+            "cur_trunk_local": cur_trunk_local,
+            "cur_offset": cur_offset,
+            "last_z": z_new.detach() if M > 0 else None,
+        }
+        return logits, new_cache
+
+    @torch.no_grad()
+    def stream_byte_patch_vae(self, idx_chunk, cache=None, max_total_chunks=None, return_all=False, episodic_mem=None):
+        """Stream an arbitrary-length byte chunk (e.g. 2KB slices over 100K+ bytes) in bounded local memory."""
+        idx_chunk = idx_chunk.long()
+        if getattr(self, "dynamic_patch", False):
+            if idx_chunk.size(0) == 1:
+                return self._stream_dynamic_single(
+                    idx_chunk, cache=cache, max_total_chunks=max_total_chunks,
+                    return_all=return_all, episodic_mem=episodic_mem
+                )
+            sub_caches = [None] * idx_chunk.size(0) if cache is None else cache["multi_dynamic"]
+            outs, next_caches = [], []
+            for b in range(idx_chunk.size(0)):
+                lo, nc = self._stream_dynamic_single(
+                    idx_chunk[b:b + 1], cache=sub_caches[b], max_total_chunks=max_total_chunks,
+                    return_all=return_all, episodic_mem=episodic_mem
+                )
+                outs.append(lo)
+                next_caches.append(nc)
+            return torch.cat(outs, dim=0), {"multi_dynamic": next_caches}
+
+        if cache is None and not return_all and episodic_mem is None:
+            return self.prefill_byte_patch_vae(idx_chunk)
+        outs = []
+        if cache is None:
+            lo, cache = self.prefill_byte_patch_vae(idx_chunk[:, :1])
+            outs.append(lo.unsqueeze(1))
+            start = 1
+        else:
+            start = 0
+        for t in range(start, idx_chunk.size(1)):
+            lo, cache = self.step_byte_patch_vae(idx_chunk[:, t:t + 1], cache)
+            outs.append(lo.unsqueeze(1))
+        all_lo = torch.cat(outs, dim=1)
+        return (all_lo if return_all else all_lo[:, -1, :]), cache
+
     @torch.no_grad()
     def prefill_byte_patch_vae(self, idx):
-        """Prefill full prompt once; returns (last_logits (B, 256), cache). Subsequent bytes run trunk 1x per patch_size."""
+        """Prefill full prompt once; returns (last_logits (B, 256), cache). Subsequent bytes run trunk 1x per patch."""
+        if getattr(self, "dynamic_patch", False):
+            return self.stream_byte_patch_vae(idx, cache=None, return_all=False)
         idx = idx.long()
         B, L = idx.shape
         S = self.patch_size
@@ -460,6 +685,9 @@ class LM(nn.Module):
         ngram_state = None
         if hasattr(self, "ngram_emb"):
             ng, ngram_state = self.ngram_emb.forward_cached(idx, None)
+            ns = getattr(self, "ngram_scale", None)
+            if ns is not None:
+                ng = ng * ns.to(ng.dtype)
             x = x + ng
         h_enc, enc_state = self.local_enc.forward_cached(x, None)
 
@@ -496,10 +724,12 @@ class LM(nn.Module):
 
     @torch.no_grad()
     def step_byte_patch_vae(self, next_byte, cache):
-        """O(1) local byte decode step; invokes the deep MLA+CLA trunk ONLY once every `patch_size` bytes."""
+        """O(1) local byte decode step; invokes the deep trunk ONLY on patch/dynamic boundaries."""
         if next_byte.ndim == 1:
             next_byte = next_byte.unsqueeze(1)
         next_byte = next_byte.long()
+        if getattr(self, "dynamic_patch", False):
+            return self.stream_byte_patch_vae(next_byte, cache=cache, return_all=False)
         B = next_byte.size(0)
         S = self.patch_size
         t = cache["pos"]
@@ -507,6 +737,9 @@ class LM(nn.Module):
         x = self.tok(next_byte)
         if hasattr(self, "ngram_emb"):
             ng, cache["ngram_state"] = self.ngram_emb.forward_cached(next_byte, cache["ngram_state"])
+            ns = getattr(self, "ngram_scale", None)
+            if ns is not None:
+                ng = ng * ns.to(ng.dtype)
             x = x + ng
         h_enc_t, cache["enc_state"] = self.local_enc.forward_cached(x, cache["enc_state"])
 
@@ -591,7 +824,11 @@ class LM(nn.Module):
         elif hasattr(self, "byte_stem"):
             x = self.byte_stem(x)
         elif hasattr(self, "ngram_emb"):
-            x = x + self.ngram_emb(idx)
+            ns = getattr(self, "ngram_scale", None)
+            if ns is None:
+                x = x + self.ngram_emb(idx)
+            else:
+                x = x + self.ngram_emb(idx) * ns.to(x.dtype)
         h_enc = self.local_enc(x)
         if engram is not None:
             h_enc = self.engram_gate_enc(h_enc, engram)
@@ -602,7 +839,37 @@ class LM(nn.Module):
             z, mu_lat, _, kld_per_byte, aux = self.dynamic_vae.route_and_encode(
                 h_enc, sample=self.cfg.get("vae_sample", True)
             )
-            h_lat = self._run_trunk(self.latent_proj(z), idx.device, z_targets=mu_lat)
+            echo_p = float(self.cfg.get("echo_noise_prob", 0.0))
+            if self.training and echo_p > 0.0:
+                echo_std = float(self.cfg.get("echo_noise_std", 0.25))
+                emask = (torch.rand(z.shape[:2], device=z.device) < echo_p).unsqueeze(-1)
+                z = z + emask.to(z.dtype) * (echo_std * torch.randn_like(z))
+            if self.cfg.get("cross_doc_mask", False) and z.size(1) >= 2:
+                Lp = z.size(1)
+                chunk_sep = torch.zeros((B, Lp), device=idx.device, dtype=torch.long)
+                chunk_sep.scatter_add_(1, aux["chunk_idx"], (idx == 0).long())
+                chunk_has_sep = chunk_sep > 0
+                doc_ids = F.pad(chunk_has_sep.long().cumsum(dim=1)[:, :-1], (1, 0), value=0)
+                caus = torch.tril(torch.ones((Lp, Lp), device=idx.device, dtype=torch.bool))
+                dmask = (caus.unsqueeze(0).unsqueeze(0) & (doc_ids[:, None, :, None] == doc_ids[:, None, None, :])) | torch.eye(Lp, device=idx.device, dtype=torch.bool).unsqueeze(0).unsqueeze(0)
+                rmask = F.pad(chunk_has_sep[:, :-1], (1, 0), value=False)
+                for b in self.blocks:
+                    b.mixer._doc_mask = dmask
+                    b.mixer._reset_mask = rmask
+                try:
+                    h_lat = self._run_trunk(self.latent_proj(z), idx.device, z_targets=mu_lat)
+                finally:
+                    for b in self.blocks:
+                        b.mixer._doc_mask = None
+                        b.mixer._reset_mask = None
+            else:
+                h_lat = self._run_trunk(self.latent_proj(z), idx.device, z_targets=mu_lat)
+            flow_steps = int(self.cfg.get("flow_infer_steps", 0))
+            if (not self.training) and flow_steps > 0 and hasattr(self, "latent_flow"):
+                flow_tol = float(self.cfg.get("flow_infer_tol", 0.05))
+                flow_alpha = float(self.cfg.get("flow_infer_alpha", 0.10))
+                z_ref = self.latent_flow.sample_dynamic(h_lat, max_steps=flow_steps, tol=flow_tol)
+                h_lat = h_lat + flow_alpha * self.latent_proj(z_ref)
             aligned = self.dynamic_vae.upsample(self.trunk_to_local(h_lat), aux)
             ratio_loss = aux["ratio_loss"]
             if hasattr(self, "jepa_pred_1") and mu_lat is not None and mu_lat.size(1) >= 2:
@@ -610,19 +877,54 @@ class LM(nn.Module):
                 p1 = self.jepa_pred_1(jn[:, :-1]).float()
                 t1 = mu_lat[:, 1:].detach().float()
                 jepa_loss = (1.0 - F.cosine_similarity(p1, t1, dim=-1, eps=1e-6)).mean()
-            if hasattr(self, "latent_flow") and mu_lat is not None and mu_lat.size(1) >= 2:
+            if self.training and hasattr(self, "latent_flow") and mu_lat is not None and mu_lat.size(1) >= 2:
                 self._last_flow_loss = self.latent_flow.loss(h_lat[:, :-1], mu_lat[:, 1:])
         else:
             S = self.patch_size
             C = L // S
             z_chunks, mu, lv, kld_per_byte = self.byte_vae(h_enc, sample=self.cfg.get("vae_sample", True))
             if z_chunks is not None:
+                echo_p = float(self.cfg.get("echo_noise_prob", 0.0))
+                if self.training and echo_p > 0.0:
+                    echo_std = float(self.cfg.get("echo_noise_std", 0.25))
+                    emask = (torch.rand(z_chunks.shape[:2], device=z_chunks.device) < echo_p).unsqueeze(-1)
+                    z_chunks = z_chunks + emask.to(z_chunks.dtype) * (echo_std * torch.randn_like(z_chunks))
                 bos = self.bos_latent.expand(B, 1, -1).to(dtype=z_chunks.dtype)
                 z_in = torch.cat([bos, z_chunks], dim=1)
             else:
                 z_in = self.bos_latent.expand(B, 1, -1).to(dtype=h_enc.dtype)
 
-            h_lat = self._run_trunk(self.latent_proj(z_in), idx.device, z_targets=mu)
+            if hasattr(self, "harmonic_gate") and z_in.size(1) > 1:
+                z_delta = F.pad(z_in[:, 1:] - z_in[:, :-1], (0, 0, 1, 0), value=0.0)
+                z_in = z_in + torch.tanh(self.harmonic_gate).to(z_in.dtype) * z_delta
+            if self.cfg.get("cross_doc_mask", False) and C >= 1:
+                # Supra2.6-style strict cross-document masking across 0x00 separators (0 extra params).
+                patch_has_sep = (idx[:, :C * S].view(B, C, S) == 0).any(dim=-1).long()
+                doc_ids = F.pad(patch_has_sep.cumsum(dim=1), (1, 0), value=0)  # (B, C+1), strictly causal
+                Lp = C + 1
+                caus = torch.tril(torch.ones((Lp, Lp), device=idx.device, dtype=torch.bool))
+                dmask = caus.unsqueeze(0).unsqueeze(0) & (doc_ids[:, None, :, None] == doc_ids[:, None, None, :])
+                # Ensure every query attends at least to itself to avoid NaN softmax.
+                eye = torch.eye(Lp, device=idx.device, dtype=torch.bool).unsqueeze(0).unsqueeze(0)
+                dmask = dmask | eye
+                rmask = F.pad(patch_has_sep, (1, 0), value=0).to(torch.bool)  # (B, C+1), 1 at doc transitions
+                for b in self.blocks:
+                    b.mixer._doc_mask = dmask
+                    b.mixer._reset_mask = rmask
+                try:
+                    h_lat = self._run_trunk(self.latent_proj(z_in), idx.device, z_targets=mu)
+                finally:
+                    for b in self.blocks:
+                        b.mixer._doc_mask = None
+                        b.mixer._reset_mask = None
+            else:
+                h_lat = self._run_trunk(self.latent_proj(z_in), idx.device, z_targets=mu)
+            flow_steps = int(self.cfg.get("flow_infer_steps", 0))
+            if (not self.training) and flow_steps > 0 and hasattr(self, "latent_flow"):
+                flow_tol = float(self.cfg.get("flow_infer_tol", 0.05))
+                flow_alpha = float(self.cfg.get("flow_infer_alpha", 0.10))
+                z_ref = self.latent_flow.sample_dynamic(h_lat, max_steps=flow_steps, tol=flow_tol)
+                h_lat = h_lat + flow_alpha * self.latent_proj(z_ref)
             slots = self.trunk_to_slots(h_lat).view(B, C + 1, S, self.local_dim)
             # Position t predicts byte t+1 (in chunk (t+1)//S, slot (t+1)%S); h_lat[:, m] saw only bytes < S*m <= t.
             aligned = slots.reshape(B, (C + 1) * S, self.local_dim)[:, 1:L + 1, :]
@@ -638,7 +940,7 @@ class LM(nn.Module):
                     jepa_loss = 0.6 * l1 + 0.4 * l2
                 else:
                     jepa_loss = l1
-            if hasattr(self, "latent_flow") and mu is not None and C >= 1:
+            if self.training and hasattr(self, "latent_flow") and mu is not None and C >= 1:
                 # Strictly causal: h_lat[:, m] saw patches < m -> denoises continuous target mu[:, m].
                 self._last_flow_loss = self.latent_flow.loss(h_lat[:, :C], mu)
 
@@ -684,6 +986,32 @@ class LM(nn.Module):
             loss = ce.sum() / denom
             if z_coeff:
                 loss = loss + z_coeff * (lg.float().logsumexp(-1).square().sum() / max(1, n_tok))
+            mh_w = float(self.cfg.get("multihot_lookahead_weight", 0.0))
+            if mh_w > 0.0 and self.training and targets.size(-1) > 2:
+                # Supra2.6-style multi-byte horizon target: soft bag over next k bytes (zero extra inference params).
+                mh_k = int(self.cfg.get("multihot_k", 4))
+                B_sz, Lm1 = targets.size(0), targets.size(1) - 1
+                lg_3d = lg.view(B_sz, Lm1, -1).float()
+                log_p = F.log_softmax(lg_3d, dim=-1)
+                bag = torch.zeros_like(log_p)
+                cnt = torch.zeros((B_sz, Lm1, 1), device=lg.device, dtype=torch.float32)
+                for off in range(1, mh_k + 1):
+                    if off >= targets.size(1):
+                        break
+                    end_i = targets.size(1) - off
+                    use_len = min(Lm1, end_i)
+                    tg_off = targets[:, off:off + use_len].long().unsqueeze(-1)
+                    bag[:, :use_len].scatter_add_(2, tg_off, torch.ones_like(tg_off, dtype=torch.float32))
+                    cnt[:, :use_len] += 1.0
+                bag = (bag > 0).float()
+                bag = bag / bag.sum(dim=-1, keepdim=True).clamp_min(1.0)
+                mh_loss = -(bag * log_p).sum(dim=-1)
+                if fm is not None:
+                    mh_m = fm.view(B_sz, Lm1)
+                    mh_loss = (mh_loss * mh_m).sum() / (mh_m.sum() + 1e-6)
+                else:
+                    mh_loss = mh_loss.mean()
+                loss = loss + mh_w * mh_loss
         else:
             chunk = 2048
             ce_parts = []

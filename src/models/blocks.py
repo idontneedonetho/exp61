@@ -65,6 +65,11 @@ class GatedCanonMixer(nn.Module):
         u, g = self.in_proj(x).chunk(2, dim=-1)
         return self.proj(F.silu(g) * self.canon(u))
 
+    def forward_cached(self, x, cos=None, sin=None, v0=None, shared_kv=None, state=None):
+        u, g = self.in_proj(x).chunk(2, dim=-1)
+        c_out, new_state = self.canon.forward_cached(u, state)
+        return self.proj(F.silu(g) * c_out), v0, (None, None), new_state
+
 
 def rotate_half(x):
     x1, x2 = x.chunk(2, dim=-1)
@@ -160,7 +165,15 @@ class FullAttention(nn.Module):
             r = self.n_heads // self.n_kv
             k = k.repeat_interleave(r, dim=1)
             v = v.repeat_interleave(r, dim=1)
-        if self.window is not None and L > self.window:
+        doc_mask = getattr(self, "_doc_mask", None)
+        if doc_mask is not None and doc_mask.shape[-1] == L:
+            attn = F.scaled_dot_product_attention(q, k, v, attn_mask=doc_mask.to(q.device), is_causal=False)
+        elif torch.onnx.is_in_onnx_export() and self.window is not None:
+            idx_p = torch.arange(L, device=q.device)
+            diff_p = idx_p[:, None] - idx_p[None, :]
+            wmask = (diff_p >= 0) & (diff_p < self.window)
+            attn = F.scaled_dot_product_attention(q, k, v, attn_mask=wmask, is_causal=False)
+        elif self.window is not None and L > self.window:
             mask = getattr(self, "_win_mask", None)
             if mask is None or mask.size(0) < L or mask.device != q.device:
                 mask = causal_sliding_mask(L, self.window, q.device)
@@ -175,6 +188,88 @@ class FullAttention(nn.Module):
         if self.accepts_v0:
             return out, v_first
         return out
+
+    def forward_cached(self, x, cos, sin, v0=None, shared_kv=None, kv_cache=None, doc_ids=None):
+        """Incremental KV-cached FullAttention (prefill L>=1, chunked stream L>1, or decode L=1)."""
+        B, L, _ = x.shape
+        qkv = self.qkv(x)
+        ho = self.n_heads * self.head_dim
+        q = qkv[..., :ho].view(B, L, self.n_heads, self.head_dim).transpose(1, 2)
+        k = qkv[..., ho:ho + self.n_kv * self.head_dim].view(B, L, self.n_kv, self.head_dim).transpose(1, 2)
+        v = qkv[..., ho + self.n_kv * self.head_dim:].view(B, L, self.n_kv, self.head_dim).transpose(1, 2)
+        v_first = v if v0 is None else v0
+        if self.value_residual and v0 is not None:
+            alpha = torch.sigmoid(self.v_lamb).to(v.dtype)
+            v = alpha * v + (1.0 - alpha) * v0.to(v.dtype)
+        if self.qk_norm:
+            q = self.q_norm(q)
+            k = self.k_norm(k)
+        if not self.nope:
+            q = apply_rope(q, cos, sin)
+            k = apply_rope(k, cos, sin)
+
+        past_len = 0 if kv_cache is None else kv_cache[0].size(2)
+        if kv_cache is not None:
+            k_all = torch.cat([kv_cache[0], k], dim=2)
+            v_all = torch.cat([kv_cache[1], v], dim=2)
+            prev_docs = kv_cache[2] if len(kv_cache) > 2 else None
+            doc_all = torch.cat([prev_docs, doc_ids], dim=1) if (doc_ids is not None and prev_docs is not None) else None
+        else:
+            k_all, v_all, doc_all = k, v, doc_ids
+
+        if L == 1:
+            if self.window is not None and k_all.size(2) > self.window:
+                k_all = k_all[:, :, -self.window:, :]
+                v_all = v_all[:, :, -self.window:, :]
+                if doc_all is not None:
+                    doc_all = doc_all[:, -self.window:]
+            if self.n_kv != self.n_heads:
+                r = self.n_heads // self.n_kv
+                k_att = k_all.repeat_interleave(r, dim=1)
+                v_att = v_all.repeat_interleave(r, dim=1)
+            else:
+                k_att, v_att = k_all, v_all
+            if doc_all is not None and bool((doc_all != doc_all[:, -1:]).any()):
+                dmask = (doc_all[:, None, None, :] == doc_all[:, -1:, None, None])
+                attn = F.scaled_dot_product_attention(q, k_att, v_att, attn_mask=dmask, is_causal=False)
+            else:
+                attn = F.scaled_dot_product_attention(q, k_att, v_att, is_causal=False)
+        else:
+            if self.n_kv != self.n_heads:
+                r = self.n_heads // self.n_kv
+                k_att = k_all.repeat_interleave(r, dim=1)
+                v_att = v_all.repeat_interleave(r, dim=1)
+            else:
+                k_att, v_att = k_all, v_all
+            K_len = k_all.size(2)
+            if past_len == 0 and self.window is None and doc_all is None:
+                attn = F.scaled_dot_product_attention(q, k_att, v_att, is_causal=True)
+            else:
+                q_pos = torch.arange(past_len, K_len, device=q.device)[:, None]
+                k_pos = torch.arange(K_len, device=q.device)[None, :]
+                diff = q_pos - k_pos
+                cmask = (diff >= 0) if self.window is None else ((diff >= 0) & (diff < self.window))
+                if doc_all is not None:
+                    q_doc = doc_all[:, past_len:]
+                    cmask = (cmask.unsqueeze(0).unsqueeze(0) & (q_doc[:, None, :, None] == doc_all[:, None, None, :])) | (diff == 0).unsqueeze(0).unsqueeze(0)
+                attn = F.scaled_dot_product_attention(q, k_att, v_att, attn_mask=cmask, is_causal=False)
+            if self.window is not None and k_all.size(2) > self.window:
+                k_all = k_all[:, :, -self.window:, :]
+                v_all = v_all[:, :, -self.window:, :]
+                if doc_all is not None:
+                    doc_all = doc_all[:, -self.window:]
+
+        if doc_all is not None and B == 1 and self.window is None and bool((doc_all[0] < doc_all[0, -1]).any()):
+            keep = doc_all[0] == doc_all[0, -1]
+            k_all = k_all[:, :, keep, :]
+            v_all = v_all[:, :, keep, :]
+            doc_all = doc_all[:, keep]
+
+        new_cache = (k_all.detach(), v_all.detach(), doc_all.detach()) if doc_all is not None else (k_all.detach(), v_all.detach())
+        attn_flat = attn.transpose(1, 2).reshape(B, L, -1)
+        if self.attn_gate:
+            attn_flat = attn_flat * torch.sigmoid(self.w_gate(x))
+        return self.proj(attn_flat), (v_first if self.accepts_v0 else v0), (None, None), new_cache
 
 
 class MLAAttention(nn.Module):
@@ -274,7 +369,23 @@ class MLAAttention(nn.Module):
             q = self.q_norm(q)
             k = self.k_norm(k)
 
-        if self.window is not None and L > self.window:
+        doc_mask = getattr(self, "_doc_mask", None)
+        if doc_mask is not None and doc_mask.size(-1) == L:
+            if self.window is not None and L > self.window:
+                mask = getattr(self, "_win_mask", None)
+                if mask is None or mask.size(0) < L or mask.device != q.device:
+                    mask = causal_sliding_mask(L, self.window, q.device)
+                    self._win_mask = mask
+                eff_mask = mask[:L, :L].unsqueeze(0).unsqueeze(0) & doc_mask
+            else:
+                eff_mask = doc_mask
+            attn = F.scaled_dot_product_attention(q, k, v, attn_mask=eff_mask, is_causal=False)
+        elif torch.onnx.is_in_onnx_export() and self.window is not None:
+            idx_p = torch.arange(L, device=q.device)
+            diff_p = idx_p[:, None] - idx_p[None, :]
+            wmask = (diff_p >= 0) & (diff_p < self.window)
+            attn = F.scaled_dot_product_attention(q, k, v, attn_mask=wmask, is_causal=False)
+        elif self.window is not None and L > self.window:
             mask = getattr(self, "_win_mask", None)
             if mask is None or mask.size(0) < L or mask.device != q.device:
                 mask = causal_sliding_mask(L, self.window, q.device)
@@ -327,6 +438,7 @@ class MLAAttention(nn.Module):
             q = self.q_norm(q)
             k_new = self.k_norm(k_new)
 
+        past_len = 0 if kv_cache is None else kv_cache[0].size(2)
         if kv_cache is not None:
             k_all = torch.cat([kv_cache[0], k_new], dim=2)
             v_all = torch.cat([kv_cache[1], v_new], dim=2)
@@ -339,15 +451,21 @@ class MLAAttention(nn.Module):
                 v_all = v_all[:, :, -self.window:, :]
             attn = F.scaled_dot_product_attention(q, k_all, v_all, is_causal=False)
         else:
-            assert kv_cache is None, "chunked prefill after non-empty kv_cache not expected"
-            if self.window is not None and L > self.window:
+            K_len = k_all.size(2)
+            if past_len == 0 and (self.window is None or L <= self.window):
+                attn = F.scaled_dot_product_attention(q, k_all, v_all, is_causal=True)
+            elif past_len == 0 and self.window is not None:
                 mask = getattr(self, "_win_mask", None)
                 if mask is None or mask.size(0) < L or mask.device != q.device:
                     mask = causal_sliding_mask(L, self.window, q.device)
                     self._win_mask = mask
                 attn = F.scaled_dot_product_attention(q, k_all, v_all, attn_mask=mask[:L, :L], is_causal=False)
             else:
-                attn = F.scaled_dot_product_attention(q, k_all, v_all, is_causal=True)
+                q_pos = torch.arange(past_len, K_len, device=q.device)[:, None]
+                k_pos = torch.arange(K_len, device=q.device)[None, :]
+                diff = q_pos - k_pos
+                cmask = (diff >= 0) if self.window is None else ((diff >= 0) & (diff < self.window))
+                attn = F.scaled_dot_product_attention(q, k_all, v_all, attn_mask=cmask, is_causal=False)
             if self.window is not None and k_all.size(2) > self.window:
                 k_all = k_all[:, :, -self.window:, :]
                 v_all = v_all[:, :, -self.window:, :]
